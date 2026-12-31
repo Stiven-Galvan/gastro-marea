@@ -19,7 +19,7 @@ function slots(date,duration,now){const day=new Date(date+'T12:00:00Z').getUTCDa
 const tableDto=t=>({id:t.id,name:t.label||'Mesa '+t.id,label:t.label,zone:t.zone,capacity:t.capacity,active:!!t.active});
 const bookingDto=r=>({id:r.id,name:r.name,date:r.date,time:time(r.start_min),startMin:r.start_min,endMin:r.start_min+r.duration,endTime:time(r.start_min+r.duration),duration:r.duration,guests:r.guests,occasion:r.occasion,status:r.status,tableId:r.table_id,tableName:r.table_label||'Mesa '+r.table_id,zone:r.zone});
 async function init(db){
- if(await first(db,'SELECT id FROM gastro_settings WHERE id=1'))return;
+ if(await first(db,'SELECT id FROM gastro_settings WHERE id=1')&&await first(db,'SELECT id FROM gastro_tables LIMIT 1'))return;
  const defaults=[[2,'Salón'],[2,'Salón'],[2,'Terraza'],[4,'Salón'],[4,'Salón'],[4,'Terraza'],[6,'Salón'],[8,'Privado']];
  await db.batch([...defaults.map(([capacity,zone],i)=>db.prepare('INSERT OR IGNORE INTO gastro_tables(id,capacity,zone) VALUES (?,?,?)').bind(i+1,capacity,zone)),db.prepare('INSERT OR IGNORE INTO gastro_settings(id,duration) VALUES (1,90)')]);
 }
@@ -212,21 +212,12 @@ const emailOk=e=>/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e)&&e.length<=254;
 const stamp=()=>new Date().toISOString();
 const intMoney=n=>isInt(n,0,999999999);
 const stmt=(db,sql,...args)=>db.prepare(sql).bind(...args);
-async function staffIdentity(request,db,{bootstrap=false}={}){
- const userId=request.headers.get('oai-authenticated-user-id'),email=str(request.headers.get('oai-authenticated-user-email'),254).toLowerCase();
- if(!userId)return null;
- let row=await first(db,'SELECT * FROM gastro_staff WHERE user_id=?',userId);
- if(row)return row.active?row:null;
- // Owner-only Sites gateway was verified on deployment. Once bound, owner cannot
- // be reassigned; never widen the Site audience before this first binding.
- if(bootstrap&&!(await first(db,"SELECT id FROM gastro_staff WHERE role='owner'"))){
-  await run(db,"INSERT OR IGNORE INTO gastro_staff(id,email,user_id,name,role) VALUES(?,?,?,?, 'owner')",uid('U-'),emailOk(email)?email:'owner@site.local',userId,'Propietario');
-  row=await first(db,'SELECT * FROM gastro_staff WHERE user_id=?',userId);
-  if(row)return row.active?row:null;
- }
- if(emailOk(email)){
-  await run(db,"UPDATE gastro_staff SET user_id=? WHERE email=? AND user_id IS NULL AND active=1 AND role<>'owner'",userId,email);
-  row=await first(db,'SELECT * FROM gastro_staff WHERE user_id=?',userId);
+// Public demo only: the visitor is the owner of a fictitious database on this device.
+async function staffIdentity(request,db){
+ let row=await first(db,"SELECT * FROM gastro_staff WHERE role='owner'");
+ if(!row){
+  await run(db,"INSERT OR IGNORE INTO gastro_staff(id,email,user_id,name,role,active) VALUES(?,?,?,?, 'owner',1)",'U-DEMO-OWNER','owner@example.test','public-demo-owner','Propietario demo');
+  row=await first(db,"SELECT * FROM gastro_staff WHERE role='owner'");
  }
  return row?.active?row:null;
 }
@@ -525,28 +516,25 @@ function createDB(engine){
  if(!saved)sqlite.run(MIGRATIONS);
  function prep(sql,values=[]){
   const rows=()=>{const stmt=sqlite.prepare(sql);try{stmt.bind(values);const r=[];while(stmt.step())r.push(stmt.getAsObject());return r;}finally{stmt.free()}};
-  const change=()=>{sqlite.run(sql,values);return {meta:{changes:sqlite.getRowsModified()}}};
+  const change=()=>{const stmt=sqlite.prepare(sql);try{stmt.bind(values);stmt.step();return {meta:{changes:sqlite.getRowsModified()}}}finally{stmt.free()}};
   return {bind(...x){return prep(sql,x)},async all(){return {results:rows()}},async first(){return rows()[0]??null},async run(){return change()},_run:change};
  }
  return {prepare:prep,async batch(stmts){sqlite.run('BEGIN');try{const rs=stmts.map(s=>s._run());sqlite.run('COMMIT');return rs}catch(e){sqlite.run('ROLLBACK');throw e}},save(){let parts=[];let a=sqlite.export();for(let i=0;i<a.length;i+=16384)parts.push(String.fromCharCode(...a.subarray(i,i+16384)));localStorage.setItem(STORAGE,btoa(parts.join('')))},close(){sqlite.close()}};
 }
-const nativeFetch=window.fetch.bind(window);
 let queue=Promise.resolve();
 function serial(fn){const p=queue.then(()=>navigator.locks?navigator.locks.request(STORAGE,fn):fn());queue=p.catch(()=>{});return p}
-window.fetch=(input,init)=>{
- const url=new URL(typeof input==='string'?input:input.url||String(input),location.href);
- if(url.origin!==location.origin||!url.pathname.startsWith('/api/'))return nativeFetch(input,init);
- return serial(async()=>{
-  let DB;
-  try{
-   DB=createDB(await SQL);
-   const headers=new Headers(init?.headers);headers.set('oai-authenticated-user-id','public-demo-owner');headers.set('oai-authenticated-user-email','owner@example.test');
-   const req=new Request(url,{...init,headers});
-   const res=await api(req,{DB});DB.save();return res;
-  }catch(e){return json({error:'No se pudo acceder al almacenamiento local. Permite guardar datos del sitio o reinicia el demo.'},503)}
-  finally{DB?.close()}
- });
-};
+// Explicit local transport. No HTTP call to GitHub Pages or production API.
+window.GASTRO_DEMO_REQUEST=(path,method='GET',body)=>serial(async()=>{
+ let DB;
+ try{
+  DB=createDB(await SQL);
+  const url=new URL('/api/'+path,location.origin);
+  const headers=new Headers({'oai-authenticated-user-id':'public-demo-owner','oai-authenticated-user-email':'owner@example.test','Content-Type':'application/json'});
+  const req={url:url.href,method,headers,text:async()=>JSON.stringify(body??{})};
+  const res=await api(req,{DB});DB.save();return res;
+ }catch(e){console.error('GASTRO demo local:',e?.message||'Error');return json({error:'No se pudo iniciar el demo local. Comprueba que el navegador permita guardar datos.'},503)}
+ finally{DB?.close()}
+});
 document.getElementById('reset-demo').addEventListener('click',()=>{if(confirm('¿Reiniciar únicamente tus datos de prueba en este navegador?'))serial(async()=>{localStorage.removeItem(STORAGE);location.href=location.pathname})});
 
 })();
